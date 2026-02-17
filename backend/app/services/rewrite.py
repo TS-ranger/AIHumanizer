@@ -3,6 +3,7 @@ from dotenv import load_dotenv
 from groq import Groq
 from app.services.similarity import calculate_similarity
 from app.services.grammar import check_grammar
+from app.services.burstiness import calculate_burstiness
 
 load_dotenv()
 
@@ -10,7 +11,7 @@ client = Groq(
     api_key=os.getenv("GROQ_API_KEY")
 )
 
-def rewrite_text(user_input):
+def rewrite_text(user_input, mode="academic"):
 
     try:
         # -------- Helper Generator Function --------
@@ -26,22 +27,24 @@ def rewrite_text(user_input):
 
             output = response.choices[0].message.content.strip()
 
-            # Cleaning layer
             if "(Note:" in output:
                 output = output.split("(Note:")[0].strip()
 
-            output = output.strip('"').strip()
+            return output.strip('"').strip()
 
-            return output
+        # -------- MODE CONFIGURATION --------
+        if mode == "academic":
+            similarity_threshold = 0.92
+            temperature_main = 0.6
 
-        # -------- PASS 1 (Normal Rewrite) --------
-        prompt_1 = f"""
+            prompt_1 = f"""
 Rewrite the text below.
 
 Rules:
 - Preserve meaning exactly.
 - Preserve all facts and technical terms.
-- Improve natural flow and sentence rhythm.
+- Maintain a formal academic tone.
+- Improve clarity and coherence.
 - Return ONLY the rewritten text.
 
 Text:
@@ -50,22 +53,52 @@ Text:
 \"\"\"
 """
 
-        output_text_1 = generate(prompt_1, temperature=0.7)
-        similarity_1 = calculate_similarity(user_input, output_text_1)
+        elif mode == "natural":
+            similarity_threshold = 0.85
+            temperature_main = 0.85
 
-        best_output = output_text_1
+            prompt_1 = f"""
+Rewrite the text so it reads naturally human-written.
+
+Strict Guidelines:
+- Vary sentence length noticeably.
+- Mix short and long sentences.
+- Avoid uniform structure.
+- Improve flow and rhythm.
+- Maintain original meaning EXACTLY.
+- Do NOT introduce new examples.
+- Do NOT add contextual expansion.
+- Do NOT elaborate beyond original scope.
+- Only restructure and rephrase.
+- Return ONLY the rewritten text.
+
+Text:
+\"\"\"
+{user_input}
+\"\"\"
+"""
+
+        else:
+            return {"error": "Invalid mode selected. Choose 'academic' or 'natural'."}
+
+        # -------- PASS 1 --------
+        output_1 = generate(prompt_1, temperature=temperature_main)
+        similarity_1 = calculate_similarity(user_input, output_1)
+
+        best_output = output_1
         best_similarity = similarity_1
 
-        # -------- PASS 2 (Conservative Rewrite if similarity low) --------
-        if similarity_1 < 0.85:
+        # -------- PASS 2: Meaning Recovery --------
+        if similarity_1 < similarity_threshold:
 
-            prompt_2 = f"""
+            conservative_prompt = f"""
 Rewrite the text conservatively.
 
-Rules:
-- Strictly preserve meaning.
-- Minimize structural changes.
-- Do NOT alter key phrases.
+Strict Rules:
+- Preserve original meaning precisely.
+- Do NOT replace key terms unnecessarily.
+- Keep core sentence structure similar.
+- Do NOT alter facts.
 - Return ONLY the rewritten text.
 
 Text:
@@ -74,20 +107,82 @@ Text:
 \"\"\"
 """
 
-            output_text_2 = generate(prompt_2, temperature=0.5)
-            similarity_2 = calculate_similarity(user_input, output_text_2)
+            output_2 = generate(conservative_prompt, temperature=0.5)
+            similarity_2 = calculate_similarity(user_input, output_2)
 
-            # Choose better version
             if similarity_2 > similarity_1:
-                best_output = output_text_2
+                best_output = output_2
                 best_similarity = similarity_2
 
-        # -------- FINAL OUTPUT --------
         final_output = best_output
         final_similarity = best_similarity
 
+        # -------- BURSTINESS CONTROL (Natural Mode Only) --------
+        burstiness_score = calculate_burstiness(final_output)
+
+        if mode == "natural":
+
+            MIN_BURSTINESS = 4
+            MAX_BURSTINESS = 15
+
+            # Too uniform → increase variation
+            if burstiness_score < MIN_BURSTINESS:
+
+                variation_prompt = f"""
+Rewrite the text with stronger variation in sentence length.
+
+- Include both short and long sentences.
+- Avoid repetitive structure.
+- Maintain original meaning exactly.
+- Do NOT add new information.
+- Return ONLY the rewritten text.
+
+Text:
+\"\"\"
+{user_input}
+\"\"\"
+"""
+
+                varied_output = generate(variation_prompt, temperature=0.9)
+                varied_similarity = calculate_similarity(user_input, varied_output)
+                varied_burstiness = calculate_burstiness(varied_output)
+
+                if varied_similarity >= 0.85:
+                    final_output = varied_output
+                    final_similarity = varied_similarity
+                    burstiness_score = varied_burstiness
+
+            # Too erratic → smooth it
+            elif burstiness_score > MAX_BURSTINESS:
+
+                smooth_prompt = f"""
+Rewrite the text with moderate sentence variation.
+
+- Maintain natural rhythm.
+- Avoid excessive fragmentation.
+- Keep meaning unchanged.
+- Do NOT add new information.
+- Return ONLY the rewritten text.
+
+Text:
+\"\"\"
+{user_input}
+\"\"\"
+"""
+
+                smooth_output = generate(smooth_prompt, temperature=0.75)
+                smooth_similarity = calculate_similarity(user_input, smooth_output)
+                smooth_burstiness = calculate_burstiness(smooth_output)
+
+                if smooth_similarity >= 0.85:
+                    final_output = smooth_output
+                    final_similarity = smooth_similarity
+                    burstiness_score = smooth_burstiness
+
+        # -------- GRAMMAR CHECK --------
         grammar_result = check_grammar(final_output)
 
+        # -------- Meaning Confidence --------
         if final_similarity >= 0.90:
             confidence = "High meaning preservation"
         elif final_similarity >= 0.85:
@@ -97,9 +192,11 @@ Text:
 
         return {
             "success": True,
+            "mode": mode,
             "humanized_text": final_output,
             "similarity_score": final_similarity,
             "meaning_confidence": confidence,
+            "burstiness_score": burstiness_score,
             "grammar": grammar_result
         }
 

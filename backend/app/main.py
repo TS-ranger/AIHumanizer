@@ -10,5 +10,5 @@ def home():
 
 @app.post("/humanize")
 async def humanize(data: HumanizeRequest):
-    result = rewrite_text(data.text)
+    result = rewrite_text(data.text, data.mode)
     return result
